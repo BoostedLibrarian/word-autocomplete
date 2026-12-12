@@ -54,7 +54,7 @@ Office.onReady((info) => {
   renderSetup();
   renderUsage();
   Office.context.document.addHandlerAsync(Office.EventType.DocumentSelectionChanged, () => tick());
-  setInterval(() => { if (document.visibilityState === "visible") tick(); }, 700);
+  setInterval(() => tick(), 700);
 });
 
 // ---------- knowledge pack (built by Claude from Notion + memory) ----------
@@ -160,9 +160,11 @@ async function readFull() {
 }
 
 // ---------- the loop: runs every 0.7 s, costs nothing until you pause ----------
+let ticks = 0;
+function why(r) { const el = $("dbg"); if (el) el.textContent = `Check #${ticks}: ${r} (${new Date().toLocaleTimeString()})`; }
 async function tick(force = false) {
-  if (busy) return;
-  busy = true;
+  if (busy) { why("busy"); return; }
+  busy = true; ticks++;
   try {
     const q = await readQuick();
 
@@ -180,37 +182,38 @@ async function tick(force = false) {
     }
 
     const sig = q.currentBefore + "\u0000" + q.hasSelection;
-    if (sig !== lastSig) { lastSig = sig; lastChangeAt = Date.now(); if (!force) return; }
-    if (!force && (!S.enabled || Date.now() - lastChangeAt < S.idleMs)) return;
-    if (!force && shown && !$("alts").classList.contains("stale")) return; // current options still valid
+    if (sig !== lastSig) { lastSig = sig; lastChangeAt = Date.now(); if (!force) return why("you're typing"); }
+    if (!force && (!S.enabled || Date.now() - lastChangeAt < S.idleMs)) return why(S.enabled ? "waiting for pause" : "switched off");
+    if (!force && shown && !$("alts").classList.contains("stale")) return why("options shown"); // current options still valid
 
     const full = await readFull();
-    if (!force && !Core.readyToSuggest(full, S.minWords)) return;
+    if (!force && !Core.readyToSuggest(full, S.minWords)) return why(`not ready (words: ${Core.countWords(full.before)}, ends: ${JSON.stringify(full.currentBefore.slice(-3))})`);
 
     const key = Core.hash(full.before.slice(-800) + "|" + full.after.slice(0, 100));
-    if (!force && key === dismissedKey) return;
+    if (!force && key === dismissedKey) return why("dismissed");
     const hit = !force && cache.get(key);
     if (hit) { lastKey = key; session.saved++; show(full, hit); renderUsage(); return; }
-    if (!force && key === lastKey) return;
+    if (!force && key === lastKey) return why("already suggested here");
 
     const apiKey = store.get("ac-key", "");
-    if (!apiKey) { renderSetup(); return; }
+    if (!apiKey) { renderSetup(); return why("no API key"); }
     const now = Date.now();
     callTimes = callTimes.filter((t) => now - t < 3600e3);
-    if (!force && (now - lastCallAt < S.minGap * 1000 || callTimes.length >= S.maxPerHour)) return; // try next tick
+    if (!force && (now - lastCallAt < S.minGap * 1000 || callTimes.length >= S.maxPerHour)) return why("rate limit"); // try next tick
     if (usageToday().tokens >= S.dailyCap) return setStatus("Daily token limit reached (change it in Settings).");
 
     lastKey = key; lastCallAt = now; callTimes.push(now);
     if (inflight) inflight.abort();
     inflight = new AbortController();
-    setStatus("Thinking…");
+    setStatus("Thinking…"); why("calling Claude");
     const result = await suggest(apiKey, full, inflight.signal);
     if (!result.alts.length) { setStatus("No suggestions this time."); return; }
     cache.set(key, result);
     show(full, result);
     maybeUpdateGist(full.earlier);
   } catch (e) {
-    if (e.name !== "AbortError") setStatus("⚠ " + e.message);
+    why("error: " + (e.message || e));
+    if (e.name !== "AbortError") setStatus("⚠ " + (e.message || e) + (e.debugInfo ? " — " + JSON.stringify(e.debugInfo).slice(0, 200) : ""));
   } finally {
     busy = false;
   }
