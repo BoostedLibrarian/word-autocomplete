@@ -74,12 +74,11 @@
     }
   }
 
-  // Should a pause trigger a call? Only at a word boundary or on an empty line.
+  // Should a pause trigger a call? Any pause, once there is enough text.
   function readyToSuggest(ctx, minWords) {
     if (ctx.hasSelection) return false;
     if (countWords(ctx.before) < minWords) return false;
-    const cb = ctx.currentBefore;
-    return cb.trim() === "" || /[\s.,;:!?؟…)\]"'”’—–-]$/.test(cb);
+    return true; // any pause counts (Word drops trailing spaces, so don't require one)
   }
 
   // Parse "Label :: text" lines from the model into up to 3 alternatives.
