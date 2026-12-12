@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Autocomplete</title>
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+  <link rel="stylesheet" href="taskpane.css" />
+</head>
+<body>
+  <header>
+    <div class="title">Autocomplete</div>
+    <label class="switch" title="Turn automatic suggestions on or off">
+      <input type="checkbox" id="enabled" checked />
+      <span>Auto</span>
+    </label>
+  </header>
+
+  <!-- first-run setup -->
+  <section id="setup" class="card setup hidden">
+    <div class="step" id="stepKey">
+      <b>1. Claude API key</b>
+      <input type="password" id="apiKey" placeholder="sk-ant-…" autocomplete="off" />
+      <button id="saveKey" class="primary">Save</button>
+      <small>Stored only in Word on this computer. Get one at console.anthropic.com → API keys.</small>
+    </div>
+    <div class="step" id="stepPack">
+      <b>2. Knowledge pack from Claude</b>
+      <input type="file" id="packFile" accept=".json,application/json" class="hidden" />
+      <button id="importPack" class="primary">Import knowledge.json</button>
+      <small>Claude builds this from your Notion and memory. Ask Claude “refresh my autocomplete pack” for a new one.</small>
+    </div>
+  </section>
+
+  <div id="status" class="status">Starting…</div>
+
+  <section id="card" class="card hidden">
+    <div id="mode" class="mode"></div>
+    <div id="suggestion" class="suggestion"></div>
+    <div id="sources" class="sources"></div>
+    <div class="actions">
+      <button id="accept" class="primary" title="Insert the whole suggestion at the cursor">Insert</button>
+      <button id="acceptOne" title="Insert only the first sentence">1st sentence</button>
+      <button id="regen" title="Ask for a different suggestion">↻</button>
+      <button id="dismiss" title="Hide this suggestion">✕</button>
+    </div>
+  </section>
+
+  <button id="now" class="wide">Suggest now</button>
+
+  <details>
+    <summary>Settings</summary>
+    <label>Model
+      <select id="model">
+        <option value="claude-haiku-5-5">Haiku (cheapest, fastest)</option>
+        <option value="claude-sonnet-5-5">Sonnet (better, ~3× cost)</option>
+      </select>
+    </label>
+    <label>Wait after typing stops (ms) <input type="number" id="idleMs" min="600" step="100" /></label>
+    <label>Minimum words before suggesting <input type="number" id="minWords" min="0" step="5" /></label>
+    <label>Min seconds between calls <input type="number" id="minGap" min="1" step="1" /></label>
+    <label>Daily token limit <input type="number" id="dailyCap" min="1000" step="10000" /></label>
+    <label><input type="checkbox" id="midSentence" /> Also suggest mid-sentence (more calls)</label>
+    <div class="row">
+      <button id="replacePack">Import new pack</button>
+      <button id="changeKey">Change API key</button>
+    </div>
+  </details>
+
+  <footer>
+    <div id="usage"></div>
+    <div id="kb"></div>
+  </footer>
+
+  <script src="core.js"></script>
+  <script src="bm25.js"></script>
+  <script src="taskpane.js"></script>
+</body>
+</html>
