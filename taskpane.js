@@ -32,14 +32,17 @@ const SYSTEM =
   "TEXT AFTER CURSOR. If the cursor is mid-sentence, each option first completes that sentence. Each option is 1-2 " +
   "sentences, or up to 70 words when starting a new paragraph. Return them with the offer_options tool; each label " +
   "is 1-3 words naming the move (Evidence, Definition, Counterpoint, Example, Implication, Transition…) and each text " +
-  "is exactly what gets inserted at the cursor.";
+  "is ONLY the new words that come after the cursor (▌): never repeat any words that are already before it.";
 const TOOL = {
   name: "offer_options",
   description: "Offer exactly 3 alternative continuations for the author to choose from.",
   input_schema: {
     type: "object",
     properties: { options: { type: "array", minItems: 3, maxItems: 3, items: {
-      type: "object", properties: { label: { type: "string" }, text: { type: "string" } }, required: ["label", "text"] } } },
+      type: "object", properties: {
+        label: { type: "string", description: "1-3 words naming the move" },
+        text: { type: "string", description: "Only the new words inserted at the cursor, continuing directly from the last word before it. Never restate earlier text." },
+      }, required: ["label", "text"] } } },
     required: ["options"],
   },
 };
@@ -256,6 +259,7 @@ async function suggest(apiKey, full, signal) {
     ? call.input.options.filter((o) => o && o.text).map((o) => ({ label: String(o.label || "Option").trim(), text: String(o.text).trim() }))
     : Core.parseAlternatives(textOf(data));
   if (!raw.length) why("couldn't read reply: " + JSON.stringify(data.content || []).slice(0, 160));
+  raw = raw.map((a) => ({ ...a, text: Core.stripOverlap(full.before, a.text).trim() })).filter((a) => a.text);
   const alts = raw.slice(0, 3).map((a) => ({
     ...a,
     sources: notes.filter((n) => { const author = (n.c || "").split(/[\s(]/)[0]; return author.length > 2 && a.text.includes(author); })

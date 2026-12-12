@@ -120,6 +120,24 @@
     return out;
   }
 
-  return { countWords, pickMode, typedThrough, joinText, firstSentence, hash, LRU, SENTENCE_END,
+  // If the model repeated text that is already before the cursor, cut it off.
+  function stripOverlap(before, text) {
+    const norm = (x) => x.replace(/\s+/g, " ").toLowerCase();
+    const b = norm(before).trimEnd(), t = text;
+    // longest suffix of `before` (>= 12 chars) that the text starts with
+    for (let k = Math.min(b.length, t.length); k >= 12; k--) {
+      const suf = b.slice(-k).trimStart();
+      const tn = norm(t);
+      if (suf.length >= 12 && tn.startsWith(suf)) {
+        // map normalized length back onto the original text
+        let i = 0, n = 0;
+        while (i < t.length && n < suf.length) { if (/\s/.test(t[i]) && /\s/.test(t[i + 1] || "")) { i++; continue; } i++; n++; }
+        return t.slice(i).replace(/^\s+/, (m) => m ? " " : "");
+      }
+    }
+    return text;
+  }
+
+  return { stripOverlap, countWords, pickMode, typedThrough, joinText, firstSentence, hash, LRU, SENTENCE_END,
     readyToSuggest, parseAlternatives, typedThroughAll, diversify };
 });
