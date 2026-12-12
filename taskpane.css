@@ -29,3 +29,12 @@ footer div { margin-bottom: 3px; }
 .step.done { opacity: .55; }
 details select { margin-left: 4px; }
 .row { display: flex; gap: 6px; margin-top: 8px; }
+.alts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 6px; }
+.alt { border: 1px solid var(--line); border-left: 3px solid var(--gold); border-radius: 6px; padding: 8px 10px; cursor: pointer; background: #fff; text-align: left; font: inherit; width: 100%; }
+.alt:hover, .alt:focus { border-color: var(--green); border-left-color: var(--green); background: #f6faf8; outline: none; }
+.alt .label { display: inline-block; font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: var(--green); font-weight: 600; margin-bottom: 3px; }
+.alt .num { color: var(--muted); margin-right: 4px; }
+.alt .text { color: #333; white-space: pre-wrap; }
+.alt .src { font-size: 11px; color: var(--muted); margin-top: 4px; }
+.alt-actions { display: flex; justify-content: space-between; margin-bottom: 10px; }
+.alts.stale .alt { opacity: .45; }

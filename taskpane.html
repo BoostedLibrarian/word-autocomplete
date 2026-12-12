@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Autocomplete</title>
   <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
-  <link rel="stylesheet" href="taskpane.css" />
+  <link rel="stylesheet" href="taskpane.css?v=2" />
 </head>
 <body>
   <header>
     <div class="title">Autocomplete</div>
-    <label class="switch" title="Turn automatic suggestions on or off">
+    <label class="switch" title="Pause suggestions">
       <input type="checkbox" id="enabled" checked />
-      <span>Auto</span>
+      <span>On</span>
     </label>
   </header>
 
@@ -34,33 +34,24 @@
 
   <div id="status" class="status">Starting…</div>
 
-  <section id="card" class="card hidden">
-    <div id="mode" class="mode"></div>
-    <div id="suggestion" class="suggestion"></div>
-    <div id="sources" class="sources"></div>
-    <div class="actions">
-      <button id="accept" class="primary" title="Insert the whole suggestion at the cursor">Insert</button>
-      <button id="acceptOne" title="Insert only the first sentence">1st sentence</button>
-      <button id="regen" title="Ask for a different suggestion">↻</button>
-      <button id="dismiss" title="Hide this suggestion">✕</button>
-    </div>
-  </section>
-
-  <button id="now" class="wide">Suggest now</button>
+  <section id="alts" class="alts"></section>
+  <div id="altActions" class="alt-actions hidden">
+    <button id="none" class="link">None of these</button>
+    <button id="regen" class="link">Other options</button>
+  </div>
 
   <details>
     <summary>Settings</summary>
     <label>Model
       <select id="model">
         <option value="claude-haiku-5-5">Haiku (cheapest, fastest)</option>
-        <option value="claude-sonnet-5-5">Sonnet (better, ~3× cost)</option>
+        <option value="claude-sonnet-5-5">Sonnet (better writing, ~20× cost)</option>
       </select>
     </label>
-    <label>Wait after typing stops (ms) <input type="number" id="idleMs" min="600" step="100" /></label>
-    <label>Minimum words before suggesting <input type="number" id="minWords" min="0" step="5" /></label>
-    <label>Min seconds between calls <input type="number" id="minGap" min="1" step="1" /></label>
-    <label>Daily token limit <input type="number" id="dailyCap" min="1000" step="10000" /></label>
-    <label><input type="checkbox" id="midSentence" /> Also suggest mid-sentence (more calls)</label>
+    <label>Pause before suggesting (ms) <input type="number" id="idleMs" min="600" step="100" /></label>
+    <label>Min seconds between suggestions <input type="number" id="minGap" min="1" step="1" /></label>
+    <label>Daily token limit <input type="number" id="dailyCap" min="1000" step="50000" /></label>
+    <label><input type="checkbox" id="autoOpen" /> Open this pane automatically with this document</label>
     <div class="row">
       <button id="replacePack">Import new pack</button>
       <button id="changeKey">Change API key</button>
@@ -72,8 +63,8 @@
     <div id="kb"></div>
   </footer>
 
-  <script src="core.js"></script>
-  <script src="bm25.js"></script>
-  <script src="taskpane.js"></script>
+  <script src="core.js?v=2"></script>
+  <script src="bm25.js?v=2"></script>
+  <script src="taskpane.js?v=2"></script>
 </body>
 </html>

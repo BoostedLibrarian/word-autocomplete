@@ -74,5 +74,53 @@
     }
   }
 
-  return { countWords, pickMode, typedThrough, joinText, firstSentence, hash, LRU, SENTENCE_END };
+  // Should a pause trigger a call? Only at a word boundary or on an empty line.
+  function readyToSuggest(ctx, minWords) {
+    if (ctx.hasSelection) return false;
+    if (countWords(ctx.before) < minWords) return false;
+    const cb = ctx.currentBefore;
+    return cb.trim() === "" || /[\s.,;:!?؟…)\]"'”’—–-]$/.test(cb);
+  }
+
+  // Parse "Label :: text" lines from the model into up to 3 alternatives.
+  function parseAlternatives(raw) {
+    const lines = String(raw || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
+    const out = [];
+    for (const line of lines) {
+      const m = line.match(/^(?:[-*•]|\d+[.)])?\s*\**([^:*]{1,32}?)\**\s*::\s*(.+)$/);
+      let label, text;
+      if (m) { label = m[1].trim(); text = m[2].trim(); }
+      else if (!out.length && lines.length === 1) { label = "Continue"; text = line; }
+      else continue;
+      text = text.replace(/^["“](.*)["”]$/, "$1").trim();
+      if (text && !out.some((a) => a.text === text)) out.push({ label, text });
+      if (out.length === 3) break;
+    }
+    return out;
+  }
+
+  // Keep the alternatives that still match what the user typed since they appeared.
+  function typedThroughAll(baseBefore, nowBefore, alts) {
+    const kept = [];
+    for (const a of alts) {
+      const rest = typedThrough(baseBefore, nowBefore, a.text);
+      if (rest !== null) kept.push({ ...a, text: rest, verbatim: a.verbatim || rest !== a.text });
+    }
+    return kept;
+  }
+
+  // At most two notes per source, best first, so options draw on different evidence.
+  function diversify(hits, k, perSource = 2) {
+    const seen = new Map(), out = [];
+    for (const h of hits) {
+      const src = (h.c || h.t || "").replace(/,\s*p\..*$/, "").replace(/\)$/, "");
+      if ((seen.get(src) || 0) >= perSource) continue;
+      seen.set(src, (seen.get(src) || 0) + 1); out.push(h);
+      if (out.length === k) break;
+    }
+    return out;
+  }
+
+  return { countWords, pickMode, typedThrough, joinText, firstSentence, hash, LRU, SENTENCE_END,
+    readyToSuggest, parseAlternatives, typedThroughAll, diversify };
 });

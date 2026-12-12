@@ -1,51 +1,58 @@
 /* global Office, Word, Core, Search */
-// Runs entirely inside Word. Reads the cursor for free, searches your knowledge
-// pack locally for free, and calls Claude only when:
-//   you've paused, you're at a natural break, the text changed,
-//   it isn't cached, and the rate/daily limits allow it.
+// Runs entirely inside Word.
+// Every time you pause, it reads where you are in the document (free), finds the
+// most relevant notes from your knowledge pack (free), and asks Claude for three
+// different ways to continue. Click one to insert it, or keep typing to ignore them.
 
-// localStorage wrapper (can be unavailable in some Office hosts)
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } },
   del(k) { try { localStorage.removeItem(k); } catch { /* ignore */ } },
 };
-
 const $ = (id) => document.getElementById(id);
+
 const DEFAULTS = {
-  enabled: true, idleMs: 1600, minWords: 20, minGap: 4, midSentence: false,
-  maxPerHour: 120, dailyCap: 100000, model: "claude-haiku-5-5",
+  enabled: true, idleMs: 1500, minWords: 12, minGap: 5, maxPerHour: 150,
+  dailyCap: 300000, model: "claude-haiku-5-5",
 };
-const LIMITS = { contextChars: 900, notesK: 3, noteChars: 380, minScore: 3 };
-const MAX_TOKENS = { finish: 40, sentence: 80, paragraph: 200 };
-const ASK = {
-  finish: "Complete the current sentence only.",
-  sentence: "Write the next sentence only.",
-  paragraph: "Write the next paragraph (max 90 words).",
+const LIMITS = {
+  sectionChars: 1400,   // current section up to the cursor (~300 tokens)
+  afterChars: 300,      // what already follows the cursor, so it isn't repeated
+  earlierInline: 1500,  // short documents: send earlier text as-is
+  notesK: 5, noteChars: 330, minScore: 2.5,
+  gistEvery: 2500,      // refresh the running summary after this many new characters
+  gistMinGapMs: 90e3,
 };
 const SYSTEM =
-  "You are an autocomplete engine inside Word. Continue the author's TEXT seamlessly in the same language, " +
-  "voice, tense and citation style. Use NOTES only when relevant. When you draw on a note, cite it in the " +
-  "author's style using the reference in its parentheses; quote only words that appear verbatim in the note. " +
-  "Never invent sources, figures or quotes. Output only the continuation text.";
+  "You are a writing partner inside Microsoft Word for an academic author. Offer exactly 3 genuinely different " +
+  "ways to continue from the cursor, e.g. adding evidence from a note, a definition, a contrast or counterpoint, " +
+  "an implication, a transition to the next point. Ground them in NOTES where relevant and cite as the note's " +
+  "parentheses show, in the author's citation style; quote only words that appear verbatim in a note. Never invent " +
+  "sources, figures or quotes. Match the author's voice. Do not repeat what is already in the document or in " +
+  "TEXT AFTER CURSOR. If the cursor is mid-sentence, each option first completes that sentence. Each option is 1-2 " +
+  "sentences, or up to 70 words when starting a new paragraph.\n" +
+  "Reply with exactly 3 lines, nothing else, each formatted:\nLabel :: continuation text\n" +
+  "where Label is 1-3 words naming the move (Evidence, Definition, Counterpoint, Example, Implication, Transition…).";
 
 const S = store.get("ac-settings", {}); for (const k in DEFAULTS) if (!(k in S)) S[k] = DEFAULTS[k];
 let pack = null, index = null;
 
-const cache = new Core.LRU(60);
-let current = null;          // { base, suggestion, sources, mode, verbatim }
+const cache = new Core.LRU(40);
+let shown = null;            // { base, alts:[{label,text,sources,verbatim}], newPara }
 let lastSig = "", lastChangeAt = 0, lastKey = "", dismissedKey = "";
 let busy = false, inflight = null, lastCallAt = 0, callTimes = [];
+let gist = { text: "", covered: 0, at: 0 }, gistBusy = false;
 const session = { calls: 0, tokens: 0, saved: 0 };
 
 Office.onReady((info) => {
   if (info.host !== Office.HostType.Word) return setStatus("Open this add-in in Word.");
   bindUI();
   loadPack(store.get("ac-pack", null), false);
+  loadGist();
   renderSetup();
   renderUsage();
-  Office.context.document.addHandlerAsync(Office.EventType.DocumentSelectionChanged, () => check());
-  setInterval(() => { if (document.visibilityState === "visible") check(); }, 1000);
+  Office.context.document.addHandlerAsync(Office.EventType.DocumentSelectionChanged, () => tick());
+  setInterval(() => { if (document.visibilityState === "visible") tick(); }, 700);
 });
 
 // ---------- knowledge pack (built by Claude from Notion + memory) ----------
@@ -63,11 +70,42 @@ function loadPack(p, persist) {
   return true;
 }
 
-function retrieve(text) {
+function retrieve(query, docText) {
   if (!index) return [];
-  const hits = index.search(text.slice(-400), LIMITS.notesK);
+  const hits = index.search(query, 12);
   const top = hits[0]?.score || 0;
-  return top >= LIMITS.minScore ? hits.filter((h) => h.score >= top * 0.4) : [];
+  if (top < LIMITS.minScore) return [];
+  const lower = docText.toLowerCase();
+  // drop quotes already pasted into the document
+  const fresh = hits.filter((h) => h.score >= top * 0.3 &&
+    !(h.k === "quote" && lower.includes(h.x.replace(/^"/, "").slice(0, 60).toLowerCase())));
+  return Core.diversify(fresh, LIMITS.notesK);
+}
+
+// ---------- running summary of the document (stored inside the .docx) ----------
+function loadGist() {
+  try { const g = Office.context.document.settings.get("ac-gist"); if (g && typeof g.text === "string") gist = g; } catch { /* ignore */ }
+}
+function saveGist() {
+  try { Office.context.document.settings.set("ac-gist", gist); Office.context.document.settings.saveAsync(() => {}); } catch { /* ignore */ }
+}
+
+async function maybeUpdateGist(earlier) {
+  if (gistBusy || earlier.length < LIMITS.earlierInline) return;
+  if (earlier.length < gist.covered) gist.covered = Math.min(gist.covered, earlier.length); // text was deleted
+  if (earlier.length - gist.covered < LIMITS.gistEvery || Date.now() - gist.at < LIMITS.gistMinGapMs) return;
+  const apiKey = store.get("ac-key", "");
+  if (!apiKey || usageToday().tokens >= S.dailyCap) return;
+  gistBusy = true;
+  try {
+    const fresh = earlier.slice(gist.covered).slice(-6000);
+    const user = (gist.text ? `CURRENT SUMMARY:\n${gist.text}\n\n` : "") + `NEW TEXT:\n${fresh}\n\n` +
+      "Update the summary of this document so far: its topic, argument, what each section covers, sources cited. " +
+      "Max 120 words, plain prose, no preamble.";
+    const data = await claude(apiKey, { model: "claude-haiku-5-5", max_tokens: 200, messages: [{ role: "user", content: user }] });
+    const text = textOf(data);
+    if (text) { gist = { text, covered: earlier.length, at: Date.now() }; saveGist(); }
+  } catch { /* summary is best-effort */ } finally { gistBusy = false; }
 }
 
 // ---------- reading the document (local, free) ----------
@@ -76,92 +114,99 @@ async function readQuick() {
     const sel = ctx.document.getSelection();
     const para = sel.paragraphs.getFirst();
     const cb = para.getRange("Start").expandTo(sel.getRange("Start"));
-    const ca = sel.getRange("End").expandTo(para.getRange("End"));
-    sel.load("text"); cb.load("text"); ca.load("text");
+    sel.load("text"); cb.load("text");
     await ctx.sync();
-    return { currentBefore: cb.text, after: ca.text.replace(/[\r\n]+$/, ""), hasSelection: sel.text.length > 0 };
+    return { currentBefore: cb.text, hasSelection: sel.text.length > 0 };
   });
 }
 
-async function readFull(quick, maxChars = 1200) {
+async function readFull() {
   return Word.run(async (ctx) => {
-    const sel = ctx.document.getSelection();
-    let prev = sel.paragraphs.getFirst().getPreviousOrNullObject();
-    prev.load("text");
+    const doc = ctx.document;
+    const sel = doc.getSelection();
+    const curPara = sel.paragraphs.getFirst();
+    const cb = curPara.getRange("Start").expandTo(sel.getRange("Start"));
+    const ca = sel.getRange("End").expandTo(sel.paragraphs.getLast().getRange("End"));
+    const next = sel.paragraphs.getLast().getNextOrNullObject();
+    const paras = doc.body.getRange("Start").expandTo(sel.getRange("Start")).paragraphs;
+    cb.load("text"); ca.load("text"); next.load("text"); sel.load("text");
+    paras.load("items/text,items/styleBuiltIn");
     await ctx.sync();
-    const parts = [];
-    let chars = quick.currentBefore.length, guard = 0;
-    while (!prev.isNullObject && chars < maxChars && guard++ < 8) {
-      if (prev.text.trim()) { parts.unshift(prev.text.trim()); chars += prev.text.length; }
-      prev = prev.getPreviousOrNullObject();
-      prev.load("text");
-      await ctx.sync();
+
+    const items = paras.items.map((p) => ({ text: p.text, h: /^(Heading[1-3]|Title)$/.test(p.styleBuiltIn || "") }));
+    if (items.length) items[items.length - 1] = { text: cb.text, h: false }; // current paragraph: only up to cursor
+    let lastH = -1;
+    items.forEach((p, i) => { if (p.h && i < items.length - 1) lastH = i; });
+    const headings = items.filter((p, i) => p.h && i < items.length - 1).map((p) => p.text.trim()).filter(Boolean);
+    const join = (arr) => arr.map((p) => p.text.trim()).filter(Boolean).join("\n");
+    let earlier = join(items.slice(0, Math.max(lastH, 0)));
+    let section = join(items.slice(lastH + 1, -1));
+    if (section.length > LIMITS.sectionChars * 1.5) { // long section or no headings: older part goes to "earlier"
+      const cut = section.length - LIMITS.sectionChars;
+      earlier = (earlier ? earlier + "\n" : "") + section.slice(0, cut);
+      section = section.slice(cut);
     }
-    parts.push(quick.currentBefore);
-    return { ...quick, before: parts.join("\n").slice(-maxChars) };
+    const before = (section ? section + "\n" : "") + cb.text;
+    const after = (ca.text.replace(/[\r\n]+$/, "") + (next.isNullObject ? "" : "\n" + next.text)).trim();
+    return {
+      currentBefore: cb.text, hasSelection: sel.text.length > 0,
+      before, after, earlier, headings,
+      currentHeading: lastH >= 0 ? items[lastH].text.trim() : "",
+      allText: join(items),
+    };
   });
 }
 
-// ---------- the gatekeeper ----------
-async function check(force = false) {
+// ---------- the loop: runs every 0.7 s, costs nothing until you pause ----------
+async function tick(force = false) {
   if (busy) return;
   busy = true;
   try {
     const q = await readQuick();
 
-    // 1. Typing along with the suggestion? Trim it, no call.
-    if (current) {
-      const rest = Core.typedThrough(current.base, q.currentBefore, current.suggestion);
-      if (rest !== null) {
-        if (rest !== current.suggestion) {
-          session.saved++;
-          current = { ...current, base: q.currentBefore, suggestion: rest, verbatim: true };
-          render(); renderUsage();
-        }
-        if (!force) return;
-      } else { current = null; render(); }
+    // Typing along with an option? Keep the matching ones, no call.
+    if (shown) {
+      const kept = Core.typedThroughAll(shown.base, q.currentBefore, shown.alts);
+      const typed = q.currentBefore !== shown.base;
+      if (kept.length && typed) {
+        session.saved++;
+        shown = { ...shown, base: q.currentBefore, alts: kept };
+        renderAlts(); renderUsage();
+      } else if (typed) {
+        $("alts").classList.add("stale"); // fade until the next pause brings fresh options
+      }
     }
 
-    // 2. Wait until the user pauses.
-    const sig = q.currentBefore + "\u0000" + q.after;
-    if (sig !== lastSig) { lastSig = sig; lastChangeAt = Date.now(); }
+    const sig = q.currentBefore + "\u0000" + q.hasSelection;
+    if (sig !== lastSig) { lastSig = sig; lastChangeAt = Date.now(); if (!force) return; }
     if (!force && (!S.enabled || Date.now() - lastChangeAt < S.idleMs)) return;
+    if (!force && shown && !$("alts").classList.contains("stale")) return; // current options still valid
 
-    // 3. Only at natural breaks.
-    if (!force && !Core.pickMode({ ...q, before: q.currentBefore }, { minWords: 0, midSentence: S.midSentence })) return;
+    const full = await readFull();
+    if (!force && !Core.readyToSuggest(full, S.minWords)) return;
 
-    const full = await readFull(q);
-    const mode = force ? (Core.pickMode(full, { minWords: 0, midSentence: true }) || "finish") : Core.pickMode(full, S);
-    if (!mode) return;
-
-    // 4. Dismissed / cached / already asked?
-    const key = mode + "|" + Core.hash(full.before.slice(-600));
+    const key = Core.hash(full.before.slice(-800) + "|" + full.after.slice(0, 100));
     if (!force && key === dismissedKey) return;
     const hit = !force && cache.get(key);
-    if (hit) { lastKey = key; session.saved++; show(full, mode, hit); renderUsage(); return; }
+    if (hit) { lastKey = key; session.saved++; show(full, hit); renderUsage(); return; }
     if (!force && key === lastKey) return;
-    lastKey = key;
 
-    // 5. Limits.
-    const key_ = store.get("ac-key", "");
-    if (!key_) { renderSetup(); return setStatus("Add your API key to start."); }
+    const apiKey = store.get("ac-key", "");
+    if (!apiKey) { renderSetup(); return; }
     const now = Date.now();
     callTimes = callTimes.filter((t) => now - t < 3600e3);
-    if (!force && (now - lastCallAt < S.minGap * 1000 || callTimes.length >= S.maxPerHour)) {
-      lastKey = ""; return setStatus("Rate limit — waiting…");
-    }
-    const today = usageToday();
-    if (today.tokens >= S.dailyCap) return setStatus("Daily token limit reached (change it in Settings).");
+    if (!force && (now - lastCallAt < S.minGap * 1000 || callTimes.length >= S.maxPerHour)) return; // try next tick
+    if (usageToday().tokens >= S.dailyCap) return setStatus("Daily token limit reached (change it in Settings).");
 
-    // 6. Call Claude.
-    lastCallAt = now; callTimes.push(now);
+    lastKey = key; lastCallAt = now; callTimes.push(now);
     if (inflight) inflight.abort();
     inflight = new AbortController();
     setStatus("Thinking…");
-    const result = await callClaude(key_, full.before, mode, inflight.signal);
-    if (!result.suggestion) { setStatus("No suggestion."); return; }
+    const result = await suggest(apiKey, full, inflight.signal);
+    if (!result.alts.length) { setStatus("No suggestions this time."); return; }
     cache.set(key, result);
-    show(full, mode, result);
+    show(full, result);
+    maybeUpdateGist(full.earlier);
   } catch (e) {
     if (e.name !== "AbortError") setStatus("⚠ " + e.message);
   } finally {
@@ -169,28 +214,45 @@ async function check(force = false) {
   }
 }
 
-async function callClaude(apiKey, text, mode, signal) {
-  const notes = retrieve(text);
+async function suggest(apiKey, full, signal) {
+  const docContext = full.earlier.length <= LIMITS.earlierInline
+    ? (full.earlier ? `EARLIER IN THE DOCUMENT:\n${full.earlier}\n\n` : "")
+    : (gist.text ? `DOCUMENT SO FAR (summary):\n${gist.text}\n\n` : `EARLIER IN THE DOCUMENT (end):\n${full.earlier.slice(-LIMITS.earlierInline)}\n\n`);
+  const outline = full.headings.length
+    ? "OUTLINE: " + full.headings.slice(-12).map((h) => h.slice(0, 60)).join(" > ") + "  (cursor is in the last section)\n\n" : "";
+  const notes = retrieve(`${full.currentHeading} ${full.before.slice(-500)}`, full.allText);
   const notesBlock = notes.length
-    ? "NOTES:\n" + notes.map((n, i) => `[${i + 1}] (${n.c || n.t}) ${n.x.slice(0, LIMITS.noteChars)}`).join("\n") + "\n\n"
-    : "";
-  const profile = (pack && pack.profile) ? `\nAuthor: ${pack.profile.slice(0, 300)}` : "";
+    ? "NOTES:\n" + notes.map((n, i) => `[${i + 1}] (${n.c || n.t}) ${n.x.slice(0, LIMITS.noteChars)}`).join("\n") + "\n\n" : "";
+  const newPara = full.currentBefore.trim() === "";
+  const user = docContext + outline + notesBlock +
+    `CURRENT SECTION, UP TO THE CURSOR:\n${full.before.slice(-LIMITS.sectionChars)}${newPara ? "\n[cursor is on a new empty paragraph]" : "▌"}\n\n` +
+    (full.after ? `TEXT AFTER CURSOR:\n${full.after.slice(0, LIMITS.afterChars)}\n\n` : "") +
+    "Give the 3 options now.";
+  const profile = pack && pack.profile ? `\nAuthor: ${pack.profile.slice(0, 300)}` : "";
+
+  const data = await claude(apiKey, {
+    model: S.model, max_tokens: newPara ? 420 : 300,
+    system: SYSTEM + profile,
+    messages: [{ role: "user", content: user }],
+  }, signal);
+  const alts = Core.parseAlternatives(textOf(data)).map((a) => ({
+    ...a,
+    sources: notes.filter((n) => { const author = (n.c || "").split(/[\s(]/)[0]; return author.length > 2 && a.text.includes(author); })
+      .map((n) => ({ title: n.c, url: n.u })),
+  }));
+  return { alts, newPara };
+}
+
+async function claude(apiKey, body, signal) {
   const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    signal,
+    method: "POST", signal,
     headers: {
       "x-api-key": apiKey,
       "anthropic-version": "2023-06-01",
       "anthropic-dangerous-direct-browser-access": "true",
       "content-type": "application/json",
     },
-    body: JSON.stringify({
-      model: S.model,
-      max_tokens: MAX_TOKENS[mode],
-      system: SYSTEM + profile,
-      stop_sequences: mode === "paragraph" ? ["\n\n"] : ["\n"],
-      messages: [{ role: "user", content: `${notesBlock}TEXT:\n${text.slice(-LIMITS.contextChars)}\n\n${ASK[mode]}` }],
-    }),
+    body: JSON.stringify(body),
   });
   const data = await res.json();
   if (!res.ok) {
@@ -199,41 +261,33 @@ async function callClaude(apiKey, text, mode, signal) {
   }
   const used = (data.usage?.input_tokens || 0) + (data.usage?.output_tokens || 0);
   session.calls++; session.tokens += used; addUsage(used); renderUsage();
-  const suggestion = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("").trim();
-  const seen = new Set();
-  const sources = notes.filter((n) => { const k = n.c || n.t; if (seen.has(k)) return false; seen.add(k); return true; })
-    .map((n) => ({ title: n.c || n.t, url: n.u }));
-  return { suggestion, sources };
+  return data;
 }
+const textOf = (data) => (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("").trim();
 
-function show(full, mode, { suggestion, sources }) {
-  current = { base: full.currentBefore, suggestion, sources, mode, verbatim: false };
-  render();
-  setStatus("Suggestion ready.");
+function show(full, result) {
+  shown = { base: full.currentBefore, alts: result.alts.map((a) => ({ ...a, verbatim: false })), newPara: result.newPara };
+  renderAlts();
+  setStatus("Click an option to insert it, or keep typing.");
 }
 
 // ---------- inserting ----------
-async function accept(onlyFirst) {
-  if (!current) return;
-  const text = onlyFirst ? Core.firstSentence(current.suggestion) : current.suggestion;
+async function insert(i) {
+  if (!shown || !shown.alts[i]) return;
+  const alt = shown.alts[i];
   try {
     await Word.run(async (ctx) => {
       const sel = ctx.document.getSelection();
       const cb = sel.paragraphs.getFirst().getRange("Start").expandTo(sel.getRange("Start"));
       cb.load("text");
       await ctx.sync();
-      const ins = current.verbatim ? text : Core.joinText(cb.text, text); // verbatim: continuing a word you started
-      sel.insertText(ins, Word.InsertLocation.end).select(Word.SelectionMode.end);
+      const text = alt.verbatim ? alt.text : Core.joinText(cb.text, alt.text);
+      sel.insertText(text, Word.InsertLocation.end).select(Word.SelectionMode.end);
       await ctx.sync();
     });
-    if (onlyFirst && text.length < current.suggestion.length) {
-      const q = await readQuick();
-      current = { ...current, base: q.currentBefore, suggestion: current.suggestion.slice(text.length), verbatim: true };
-      lastSig = q.currentBefore + "\u0000" + q.after;
-    } else {
-      current = null;
-    }
-    render();
+    shown = null; renderAlts();
+    lastSig = ""; // new options come at the next pause
+    setStatus("Inserted. Pause again for the next options.");
   } catch (e) { setStatus("⚠ " + e.message); }
 }
 
@@ -243,25 +297,35 @@ function usageToday() {
   const u = store.get("ac-usage", {});
   return u.date === d ? u : { date: d, tokens: 0, calls: 0 };
 }
-function addUsage(tokens) {
-  const u = usageToday(); u.tokens += tokens; u.calls++; store.set("ac-usage", u);
-}
+function addUsage(tokens) { const u = usageToday(); u.tokens += tokens; u.calls++; store.set("ac-usage", u); }
 
 // ---------- UI ----------
-function render() {
-  $("card").classList.toggle("hidden", !current);
-  if (!current) return;
-  $("mode").textContent = { finish: "Finish sentence", sentence: "Next sentence", paragraph: "Next paragraph" }[current.mode];
-  $("suggestion").textContent = current.suggestion;
-  $("acceptOne").classList.toggle("hidden", Core.firstSentence(current.suggestion).length >= current.suggestion.trim().length);
-  const box = $("sources");
-  box.innerHTML = "";
-  (current.sources || []).forEach((s, i) => {
-    if (i === 0) box.append("From: "); else box.append(" · ");
-    const el = document.createElement(s.url ? "a" : "span");
-    el.textContent = s.title;
-    if (s.url) { el.href = s.url; el.target = "_blank"; el.rel = "noopener"; }
-    box.append(el);
+function renderAlts() {
+  const box = $("alts");
+  box.innerHTML = ""; box.classList.remove("stale");
+  $("altActions").classList.toggle("hidden", !shown);
+  if (!shown) return;
+  shown.alts.forEach((a, i) => {
+    const b = document.createElement("button");
+    b.className = "alt"; b.title = "Insert at the cursor";
+    const lab = document.createElement("div"); lab.className = "label";
+    const num = document.createElement("span"); num.className = "num"; num.textContent = i + 1;
+    lab.append(num, a.label);
+    const tx = document.createElement("div"); tx.className = "text"; tx.textContent = a.text;
+    b.append(lab, tx);
+    if (a.sources && a.sources.length) {
+      const src = document.createElement("div"); src.className = "src"; src.append("From: ");
+      a.sources.forEach((s, j) => {
+        if (j) src.append(" · ");
+        const el = document.createElement(s.url ? "a" : "span");
+        el.textContent = s.title;
+        if (s.url) { el.href = s.url; el.target = "_blank"; el.rel = "noopener"; el.onclick = (e) => e.stopPropagation(); }
+        src.append(el);
+      });
+      b.append(src);
+    }
+    b.onclick = () => insert(i);
+    box.append(b);
   });
 }
 
@@ -270,8 +334,8 @@ function renderSetup() {
   $("setup").classList.toggle("hidden", hasKey && hasPack);
   $("stepKey").classList.toggle("done", hasKey);
   $("stepPack").classList.toggle("done", hasPack);
-  if (hasKey && hasPack) setStatus(S.enabled ? "Watching. Pause at the end of a sentence or on a new line." : "Auto is off. Use “Suggest now”.");
-  else if (hasKey) setStatus("Works without a pack too, but suggestions won't use your notes.");
+  if (hasKey && hasPack) setStatus(S.enabled ? "Ready. Pause while writing and options will appear here." : "Paused.");
+  else if (hasKey) setStatus("Works without a pack, but options won't draw on your notes.");
   else setStatus("Two quick steps to finish setup.");
 }
 
@@ -286,15 +350,20 @@ function renderUsage() {
 function bindUI() {
   const save = () => store.set("ac-settings", S);
   $("enabled").checked = S.enabled;
-  for (const id of ["idleMs", "minWords", "minGap", "dailyCap", "model"]) $(id).value = S[id];
-  $("midSentence").checked = S.midSentence;
+  for (const id of ["idleMs", "minGap", "dailyCap", "model"]) $(id).value = S[id];
   $("enabled").onchange = (e) => { S.enabled = e.target.checked; save(); renderSetup(); };
   $("idleMs").onchange = (e) => { S.idleMs = Math.max(600, +e.target.value); save(); };
-  $("minWords").onchange = (e) => { S.minWords = Math.max(0, +e.target.value); save(); };
   $("minGap").onchange = (e) => { S.minGap = Math.max(1, +e.target.value); save(); };
   $("dailyCap").onchange = (e) => { S.dailyCap = Math.max(1000, +e.target.value); save(); renderUsage(); };
-  $("model").onchange = (e) => { S.model = e.target.value; save(); };
-  $("midSentence").onchange = (e) => { S.midSentence = e.target.checked; save(); };
+  $("model").onchange = (e) => { S.model = e.target.value; save(); cache.m.clear(); };
+
+  // open automatically next time this document is opened
+  let stored = null;
+  try { stored = Office.context.document.settings.get("Office.AutoShowTaskpaneWithDocument"); } catch { /* ignore */ }
+  $("autoOpen").checked = stored !== false;
+  const setAuto = (v) => { try { Office.context.document.settings.set("Office.AutoShowTaskpaneWithDocument", v); Office.context.document.settings.saveAsync(() => {}); } catch { /* ignore */ } };
+  if (stored === null) setAuto(true); // first time in this document
+  $("autoOpen").onchange = (e) => setAuto(e.target.checked);
 
   $("saveKey").onclick = () => {
     const k = $("apiKey").value.trim();
@@ -317,9 +386,6 @@ function bindUI() {
     e.target.value = "";
   };
 
-  $("accept").onclick = () => accept(false);
-  $("acceptOne").onclick = () => accept(true);
-  $("dismiss").onclick = () => { dismissedKey = lastKey; current = null; render(); setStatus("Dismissed."); };
-  $("regen").onclick = () => { current = null; render(); check(true); };
-  $("now").onclick = () => { current = null; render(); check(true); };
+  $("none").onclick = () => { dismissedKey = lastKey; shown = null; renderAlts(); setStatus("OK. New options at your next pause."); };
+  $("regen").onclick = () => { shown = null; renderAlts(); tick(true); };
 }
