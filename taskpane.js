@@ -30,9 +30,19 @@ const SYSTEM =
   "parentheses show, in the author's citation style; quote only words that appear verbatim in a note. Never invent " +
   "sources, figures or quotes. Match the author's voice. Do not repeat what is already in the document or in " +
   "TEXT AFTER CURSOR. If the cursor is mid-sentence, each option first completes that sentence. Each option is 1-2 " +
-  "sentences, or up to 70 words when starting a new paragraph.\n" +
-  "Reply with exactly 3 lines, nothing else, each formatted:\nLabel :: continuation text\n" +
-  "where Label is 1-3 words naming the move (Evidence, Definition, Counterpoint, Example, Implication, Transition…).";
+  "sentences, or up to 70 words when starting a new paragraph. Return them with the offer_options tool; each label " +
+  "is 1-3 words naming the move (Evidence, Definition, Counterpoint, Example, Implication, Transition…) and each text " +
+  "is exactly what gets inserted at the cursor.";
+const TOOL = {
+  name: "offer_options",
+  description: "Offer exactly 3 alternative continuations for the author to choose from.",
+  input_schema: {
+    type: "object",
+    properties: { options: { type: "array", minItems: 3, maxItems: 3, items: {
+      type: "object", properties: { label: { type: "string" }, text: { type: "string" } }, required: ["label", "text"] } } },
+    required: ["options"],
+  },
+};
 
 const S = store.get("ac-settings", {}); for (const k in DEFAULTS) if (!(k in S)) S[k] = DEFAULTS[k];
 let pack = null, index = null;
@@ -236,11 +246,17 @@ async function suggest(apiKey, full, signal) {
   const profile = pack && pack.profile ? `\nAuthor: ${pack.profile.slice(0, 300)}` : "";
 
   const data = await claude(apiKey, {
-    model: S.model, max_tokens: newPara ? 420 : 300,
+    model: S.model, max_tokens: newPara ? 480 : 360,
     system: SYSTEM + profile,
+    tools: [TOOL], tool_choice: { type: "tool", name: "offer_options" },
     messages: [{ role: "user", content: user }],
   }, signal);
-  const alts = Core.parseAlternatives(textOf(data)).map((a) => ({
+  const call = (data.content || []).find((b) => b.type === "tool_use");
+  let raw = call && call.input && Array.isArray(call.input.options)
+    ? call.input.options.filter((o) => o && o.text).map((o) => ({ label: String(o.label || "Option").trim(), text: String(o.text).trim() }))
+    : Core.parseAlternatives(textOf(data));
+  if (!raw.length) why("couldn't read reply: " + JSON.stringify(data.content || []).slice(0, 160));
+  const alts = raw.slice(0, 3).map((a) => ({
     ...a,
     sources: notes.filter((n) => { const author = (n.c || "").split(/[\s(]/)[0]; return author.length > 2 && a.text.includes(author); })
       .map((n) => ({ title: n.c, url: n.u })),
