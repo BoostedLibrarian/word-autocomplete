@@ -46,6 +46,8 @@ const session = { calls: 0, tokens: 0, saved: 0 };
 
 Office.onReady((info) => {
   if (info.host !== Office.HostType.Word) return setStatus("Open this add-in in Word.");
+  window.addEventListener("error", (e) => setStatus("⚠ " + e.message));
+  window.addEventListener("unhandledrejection", (e) => setStatus("⚠ " + (e.reason && e.reason.message || e.reason)));
   bindUI();
   loadPack(store.get("ac-pack", null), false);
   loadGist();
@@ -339,7 +341,7 @@ function renderSetup() {
   else setStatus("Two quick steps to finish setup.");
 }
 
-function setStatus(t) { $("status").textContent = t; }
+function setStatus(t) { $("status").textContent = t; $("status").classList.toggle("error", t.startsWith("⚠")); }
 
 function renderUsage() {
   const t = usageToday();

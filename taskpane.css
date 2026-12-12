@@ -1,6 +1,7 @@
 :root { --green: #00573F; --gold: #C9A227; --muted: #6b6b6b; --line: #e3e3e3; }
 * { box-sizing: border-box; }
-body { font: 13px/1.45 "Segoe UI", system-ui, sans-serif; margin: 0; padding: 12px; color: #1f1f1f; }
+html, body { background: #fff; }
+body { font: 13px/1.45 "Segoe UI", system-ui, sans-serif; margin: 0; padding: 12px; color: #1f1f1f; min-height: 100vh; }
 header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
 .title { font-weight: 600; font-size: 15px; color: var(--green); }
 .switch { display: flex; gap: 4px; align-items: center; cursor: pointer; }
@@ -21,7 +22,7 @@ details label { display: block; margin: 6px 0; }
 details input[type=number] { width: 80px; margin-left: 4px; }
 footer { border-top: 1px solid var(--line); padding-top: 8px; font-size: 11px; color: var(--muted); }
 footer div { margin-bottom: 3px; }
-.hidden { display: none; }
+.hidden { display: none !important; }
 .setup .step { margin-bottom: 12px; }
 .setup .step b { display: block; margin-bottom: 4px; }
 .setup input[type=password] { width: 100%; padding: 5px; margin-bottom: 6px; border: 1px solid var(--line); border-radius: 4px; }
@@ -38,3 +39,6 @@ details select { margin-left: 4px; }
 .alt .src { font-size: 11px; color: var(--muted); margin-top: 4px; }
 .alt-actions { display: flex; justify-content: space-between; margin-bottom: 10px; }
 .alts.stale .alt { opacity: .45; }
+
+.status.error { color: #b3261e; font-weight: 600; }
+input, select, button { color: #1f1f1f; }
