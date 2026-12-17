@@ -12,9 +12,10 @@ const store = {
 const $ = (id) => document.getElementById(id);
 
 const DEFAULTS = {
-  enabled: true, idleMs: 1500, minWords: 12, minGap: 5, maxPerHour: 150,
+  enabled: true, idleMs: 1500, minGap: 5, maxPerHour: 150,
   dailyCap: 300000, model: "claude-haiku-5-5",
 };
+const MIN_WORDS = 4; // enough to start a fresh document
 const LIMITS = {
   sectionChars: 1400,   // current section up to the cursor (~300 tokens)
   afterChars: 300,      // what already follows the cursor, so it isn't repeated
@@ -200,7 +201,7 @@ async function tick(force = false) {
     if (!force && shown && !$("alts").classList.contains("stale")) return why("options shown"); // current options still valid
 
     const full = await readFull();
-    if (!force && !Core.readyToSuggest(full, S.minWords)) return why(`not ready (words: ${Core.countWords(full.before)}, ends: ${JSON.stringify(full.currentBefore.slice(-3))})`);
+    if (!force && !Core.readyToSuggest(full, MIN_WORDS)) return why(`not ready (words: ${Core.countWords(full.before)}, ends: ${JSON.stringify(full.currentBefore.slice(-3))})`);
 
     const key = Core.hash(full.before.slice(-800) + "|" + full.after.slice(0, 100));
     if (!force && key === dismissedKey) return why("dismissed");
